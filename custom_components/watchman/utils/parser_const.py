@@ -42,7 +42,7 @@ HA_DOMAINS = [
 # following patterns are ignored by watchman as they are neither entities, nor actions
 BUNDLED_IGNORED_ITEMS = [
     "timer.cancelled", "timer.finished", "timer.started", "timer.restarted",
-    "timer.paused", "event.*", "date.*", "time.*", "map.*", "homeassistant.*", "lovelace.*"
+    "timer.paused", "event.*", "date.*", "time.*", "map.*", "homeassistant.*"
 ]
 
 

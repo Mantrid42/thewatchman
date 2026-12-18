@@ -41,6 +41,17 @@ from .parser_const import (
 from .yaml_loader import LineLoader
 
 
+FOUND_ITEMS_QUERY = """
+    SELECT fi.entity_id, pf.path, fi.line, fi.item_type, fi.parent_type, fi.parent_alias, fi.parent_id
+    FROM found_items fi
+    JOIN processed_files pf ON fi.file_id = pf.file_id
+    WHERE fi.item_type != 'scene_definition'
+      AND (fi.item_type != 'entity' OR fi.entity_id NOT IN (
+          SELECT entity_id FROM found_items WHERE item_type = 'scene_definition'
+      ))
+"""
+
+
 @dataclass
 class ParseResult:
     """Dataclass to hold parse statistics."""
@@ -375,6 +386,28 @@ def _recursive_search(
     is_esphome = file_type == "esphome_yaml"
 
     if isinstance(data, dict):
+        # Index literal scene declarations alongside their source file. Resolve
+        # them at read time so unchanged files retain their original references.
+        if data.get("action", data.get("service")) == "scene.create":
+            payload = data.get("data") or data.get("data_template")
+            scene_id = payload.get("scene_id") if isinstance(payload, dict) else None
+            if (
+                isinstance(scene_id, str)
+                and not getattr(scene_id, "is_tag", False)
+                and re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", scene_id)
+            ):
+                results.append({
+                    "line": getattr(scene_id, "line", 0),
+                    "entity_id": f"scene.{scene_id}",
+                    "item_type": "scene_definition",
+                    "is_key": False,
+                    "key_name": "scene_id",
+                    "is_automation_context": False,
+                    "parent_type": None,
+                    "parent_id": None,
+                    "parent_alias": None,
+                })
+
         for key, value in data.items():
             line_no = getattr(key, "line", None)
 
@@ -475,11 +508,15 @@ def _recursive_search(
         line_no = getattr(data, "line", None)
         key_name = parent_key
 
-        # Ignore direct string values of IGNORED_VALUE_KEYS (e.g. trigger, condition intents)
-        # EXCEPT when the value is a Jinja2 template — those must be scanned for entities (Heuristic 21).
-        if key_name and str(key_name).lower() in IGNORED_VALUE_KEYS:
-            if not is_template(data):
-                return
+        # Only a bare selector names an implementation. Lists, templates
+        # and surrounding text can still contain real references.
+        if (
+            key_name in IGNORED_VALUE_KEYS
+            and breadcrumbs
+            and isinstance(breadcrumbs[-1], dict)
+            and re.fullmatch(r"[a-z0-9_]+[.][a-z0-9_]+", data.strip())
+        ):
+            return
 
         # Sanitize Jinja comments to avoid false positives inside comments
         # We process a copy so we don't modify the original 'data' object which might have attributes
@@ -629,7 +666,15 @@ def _parse_content(content: str, file_type: str, filepath: str | None = None, lo
         if filepath and filepath.endswith("core.config_entries"):
             _parse_config_entries_file(data, results, file_type, entity_pattern)
         else:
-            # Pass DEFAULT_CONTEXT explicitly if needed, or let it default to None -> DEFAULT_CONTEXT inside
+            if (
+                filepath
+                and Path(filepath).parent.name == ".storage"
+                and Path(filepath).name.startswith("lovelace")
+                and isinstance(data, dict)
+                and "version" in data and "data" in data
+                and data.get("key") == Path(filepath).name
+            ):
+                del data["key"]
             _recursive_search(data, [], results, file_type, entity_pattern)
 
     # Deduplication
@@ -1194,14 +1239,10 @@ class WatchmanParser:
             List of tuples: (entity_id, path, line, item_type, parent_type, parent_alias, parent_id)
 
         """
-        query = """
-            SELECT fi.entity_id, pf.path, fi.line, fi.item_type, fi.parent_type, fi.parent_alias, fi.parent_id
-            FROM found_items fi
-            JOIN processed_files pf ON fi.file_id = pf.file_id
-        """
+        query = FOUND_ITEMS_QUERY
         params = ()
         if item_type and item_type != 'all':
-            query += " WHERE fi.item_type = ?"
+            query += " AND fi.item_type = ?"
             params = (item_type,)
 
         query += " ORDER BY pf.path, fi.line"
@@ -1221,7 +1262,7 @@ class WatchmanParser:
             cursor.execute("""
                 SELECT is_automation_context, parent_type, parent_alias, parent_id
                 FROM found_items
-                WHERE entity_id = ?
+                WHERE entity_id = ? AND item_type != 'scene_definition'
                 LIMIT 1
             """, (entity_id,))
             row = cursor.fetchone()

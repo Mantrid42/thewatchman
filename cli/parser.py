@@ -15,10 +15,10 @@ if str(project_root) not in sys.path:
 
 # Import shared core library
 try:
-    from custom_components.watchman.utils.parser_core import WatchmanParser
+    from custom_components.watchman.utils.parser_core import FOUND_ITEMS_QUERY, WatchmanParser
 except ImportError:
     # Fallback or error handling if running in isolation without project structure
-    print("Error: Could not import WatchmanParser from custom_components.watchman.utils.parser_core", file=sys.stderr)
+    print("Error: Could not import FOUND_ITEMS_QUERY, WatchmanParser from custom_components.watchman.utils.parser_core", file=sys.stderr)
     sys.exit(1)
 
 def print_header(text):
@@ -125,13 +125,7 @@ def main():
                 """)
                 processed_files = cursor.fetchall()
 
-                # Fetch found items
-                cursor.execute("""
-                    SELECT fi.entity_id, pf.path, fi.line, fi.item_type, fi.parent_type, fi.parent_alias, fi.parent_id
-                    FROM found_items fi
-                    JOIN processed_files pf ON fi.file_id = pf.file_id
-                    ORDER BY pf.path, fi.line
-                """)
+                cursor.execute(FOUND_ITEMS_QUERY + " ORDER BY pf.path, fi.line")
                 all_items = cursor.fetchall()
         except sqlite3.Error as e:
             print(f"Database error: {e}", file=sys.stderr)
