@@ -5,6 +5,7 @@ from custom_components.watchman import async_migrate_entry, async_setup_entry
 from custom_components.watchman.const import (
     CONF_IGNORED_FILES,
     CONF_IGNORED_ITEMS,
+    CONF_IGNORED_STATES,
     CONF_STARTUP_DELAY,
     CONFIG_ENTRY_MINOR_VERSION,
     CONFIG_ENTRY_VERSION,
@@ -164,6 +165,7 @@ async def test_migrate_v2_minor_upgrade_adds_enforce_file_size(hass: HomeAssista
     mock_entry.minor_version = 4
     mock_entry.data = {
         CONF_STARTUP_DELAY: 30,
+        CONF_IGNORED_STATES: ["disabled", "unknown", "unavailable"],
         CONF_LOG_OBFUSCATE: True
     }
     mock_entry.options = {}
@@ -180,6 +182,7 @@ async def test_migrate_v2_minor_upgrade_adds_enforce_file_size(hass: HomeAssista
     args, kwargs = hass.config_entries.async_update_entry.call_args
     updated_data = kwargs["data"]
 
+    assert updated_data[CONF_IGNORED_STATES] == ["registry_disabled", "unknown", "unavailable"]
     assert CONF_ENFORCE_FILE_SIZE in updated_data
     assert updated_data[CONF_ENFORCE_FILE_SIZE] is True
     assert kwargs["minor_version"] == 6

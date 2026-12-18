@@ -37,6 +37,7 @@ from .const import (
     STATE_SAFE_MODE,
     STATE_WAITING_HA,
     STORAGE_VERSION,
+    TRACKED_STATE_REGISTRY_DISABLED,
 )
 from .coordinator import WatchmanCoordinator
 from .hub import WatchmanHub
@@ -328,6 +329,14 @@ async def async_migrate_entry(hass: HomeAssistant, config_entry: ConfigEntry) ->
                 val = data.get(key, "")
                 if isinstance(val, str):
                     data[key] = [x.strip() for x in val.split(",") if x.strip()]
+            # 0.8.4 persisted the old presentation name for registry-disabled
+            # entries. Keep the exclusion effective after the state rename.
+            states = data.get(CONF_IGNORED_STATES, [])
+            if isinstance(states, list) and "disabled" in states:
+                data[CONF_IGNORED_STATES] = [
+                    TRACKED_STATE_REGISTRY_DISABLED if state == "disabled" else state
+                    for state in states
+                ]
             current_minor = 6
 
         if current_minor != config_entry.minor_version:
