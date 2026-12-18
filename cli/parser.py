@@ -15,7 +15,10 @@ if str(project_root) not in sys.path:
 
 # Import shared core library
 try:
-    from custom_components.watchman.utils.parser_core import FOUND_ITEMS_QUERY, WatchmanParser
+    from custom_components.watchman.utils.parser_core import (
+        FOUND_ITEMS_QUERY,
+        WatchmanParser,
+    )
 except ImportError:
     # Fallback or error handling if running in isolation without project structure
     print("Error: Could not import FOUND_ITEMS_QUERY, WatchmanParser from custom_components.watchman.utils.parser_core", file=sys.stderr)

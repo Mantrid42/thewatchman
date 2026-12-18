@@ -277,37 +277,49 @@ def format_column_text(data: Any, width: int, extra: str | None = None) -> str:
     return out
 
 
-def format_occurrences(occurrences: list[dict[str, Any]], width: int) -> str:
-    """Format occurrence locations, handling UI helpers gracefully."""
-    helpers = set()
-    files = {}
+def _location_label(context: dict[str, Any]) -> str:
+    """Return a short title without using the display name for grouping."""
+    kind = context.get("parent_type") or ""
+    alias = context.get("parent_alias") or context.get("owner_name") or context.get("parent_id")
+    if kind.startswith("helper_"):
+        helper = kind.removeprefix("helper_").capitalize()
+        helper_icon = {"Group": "👥", "Template": "🧩"}.get(helper, "")
+        return f'{helper_icon} {helper}: "{alias or "Unknown"}"'
+    if kind == "dashboard":
+        dashboard = context.get("dashboard_title") or context.get("dashboard_url") or context.get("dashboard_id") or "Dashboard"
+        view = context.get("view_title") or context.get("view_path")
+        if not view and context.get("view_number"):
+            view = f"View {context['view_number']}"
+        parts = [dashboard, view, context.get("card_title")]
+        return "📊 " + " → ".join(dict.fromkeys(part for part in parts if part))
+    if kind == "automation" and context.get("owner_status"):
+        return f"💤 {alias} ({context['owner_status']})"
+    icon = {"automation": "🤖", "script": "📜", "scene": "🎬", "template": "🧩"}.get(kind)
+    return f"{icon} {alias or kind.capitalize()}" if icon else ""
 
+
+def format_occurrences(
+    occurrences: list[dict[str, Any]], width: int, *, compact: bool = False
+) -> str:
+    """Group by structural position, retaining compact file lists for sensors."""
+    groups: dict[tuple[str, str, str], set[int]] = {}
     for occ in occurrences:
-        context = occ.get("context")
-        path = occ["path"]
-        line = occ["line"]
+        context = occ.get("context") or {}
+        helper = (context.get("parent_type") or "").startswith("helper_")
+        if compact and not helper:
+            context = {}
+        label = _location_label(context)
+        identity = context.get("group") or context.get("parent_id") or ""
+        key = ("" if helper else occ["path"], identity, label)
+        groups.setdefault(key, set()).add(int(occ["line"]))
 
-        # Check for UI Helper
-        if context and context.get("parent_type", "").startswith("helper_"):
-            p_type = context["parent_type"].replace("helper_", "").capitalize()
-            alias = context.get("parent_alias") or "Unknown"
-
-            emoji = ""
-            if p_type == "Group":
-                emoji = "👥"
-            elif p_type == "Template":
-                emoji = "🧩"
-
-            helpers.add(f'{emoji} {p_type}: "{alias}"')
-        else:
-            # Standard File
-            if path not in files:
-                files[path] = []
-            files[path].append(str(line))
-
-    lines = sorted(helpers)
-    for path, line_numer_list in sorted(files.items()):
-        lines.append(f"📄 {path}:{','.join(line_numer_list)}")
-
-    out = "\n".join(lines)
-    return format_column_text(out, width)
+    lines = []
+    for (path, _, label), numbers in sorted(
+        groups.items(), key=lambda item: (item[0][0], min(item[1]))
+    ):
+        if label:
+            lines.append(label)
+        if path:
+            prefix = "   " if label else "📄 "
+            lines.append(f"{prefix}{path}:{','.join(map(str, sorted(numbers)))}")
+    return format_column_text("\n".join(lines), width)

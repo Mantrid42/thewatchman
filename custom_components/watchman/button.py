@@ -6,7 +6,13 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_CREATE_FILE, CONF_FORCE_PARSING, CONF_REPORT_PATH, DOMAIN, REPORT_SERVICE_NAME
+from .const import (
+    CONF_CREATE_FILE,
+    CONF_FORCE_PARSING,
+    CONF_REPORT_PATH,
+    DOMAIN,
+    REPORT_SERVICE_NAME,
+)
 from .utils.entity import update_or_cleanup_entity
 from .utils.utils import get_config
 

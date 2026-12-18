@@ -9,7 +9,10 @@
   +--------------------------------+----------+---------------------------------------------------------------+
   | Entity ID                      | State    | Location                                                      |
   +--------------------------------+----------+---------------------------------------------------------------+
-  | sensor.entity3                 | missing  | 📄 test_report_exclusion.yaml:16,24                           |
+  | sensor.entity3                 | missing  | 🤖 Enabled Automation                                         |
+  |                                |          |    test_report_exclusion.yaml:16                              |
+  |                                |          | 💤 Disabled Automation 2 (off)                                |
+  |                                |          |    test_report_exclusion.yaml:24                              |
   +--------------------------------+----------+---------------------------------------------------------------+
   
   -== Report created on 01 Jan 2026 12:00:00

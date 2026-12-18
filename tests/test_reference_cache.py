@@ -1,15 +1,15 @@
 """Inspect actual YAML, storage and incremental database reads."""
 
 import os
+from pathlib import Path
 from unittest.mock import patch
 
-import pytest
-
 from custom_components.watchman.utils import parser_core
+import pytest
 
 
 @pytest.mark.parametrize("syntax", ["service", "action"])
-async def test_scene_lifetime(tmp_path, syntax):
+async def test_scene_lifetime(tmp_path: Path, syntax: str) -> None:
     """Removing a definition must expose references in untouched dashboards."""
     storage = tmp_path / ".storage"
     storage.mkdir()
@@ -32,12 +32,23 @@ async def test_scene_lifetime(tmp_path, syntax):
 """)
     db = str(tmp_path / "test.db")
     parser = parser_core.WatchmanParser(db)
-    await parser.async_parse(str(tmp_path), [], custom_domains=["scene", "light", "sensor", "climate", "lovelace"])
+    await parser.async_parse(
+        str(tmp_path),
+        [],
+        custom_domains=["scene", "light", "sensor", "climate", "lovelace"],
+    )
     assert {row[0] for row in parser.get_found_items()} == {
-        "scene.create", "scene.missing", "climate.lounge", "sensor.dynamic", "light.is_real", "light.missing",
+        "scene.create",
+        "scene.missing",
+        "climate.lounge",
+        "sensor.dynamic",
+        "light.is_real",
+        "light.missing",
     }
     parser = parser_core.WatchmanParser(db)
-    with patch.object(parser_core, "process_file_sync", wraps=parser_core.process_file_sync) as process:
+    with patch.object(
+        parser_core, "process_file_sync", wraps=parser_core.process_file_sync
+    ) as process:
         await parser.async_parse(str(tmp_path), [])
         process.assert_not_called()
         source.unlink()
@@ -46,7 +57,7 @@ async def test_scene_lifetime(tmp_path, syntax):
     assert "scene.previous" in {row[0] for row in parser.get_found_items("entity")}
 
 
-async def test_force_and_selectors(tmp_path):
+async def test_force_and_selectors(tmp_path: Path) -> None:
     """Keep targets, nested lists, templates and real actions."""
     path = tmp_path / "automations.yaml"
     path.write_text("""triggers:
@@ -68,7 +79,10 @@ actions:
     os.utime(path, (1, 1))
     await parser.async_parse(str(tmp_path), [])
     assert {row[0] for row in parser.get_found_items()} == {
-        "light.is_on", "timer.real", "sensor.real", "light.gone",
+        "light.is_on",
+        "timer.real",
+        "sensor.real",
+        "light.gone",
     }
     await parser.async_parse(str(tmp_path), [], ignore_mtime=True)
     assert [row[0] for row in parser.get_found_items()] == ["sensor.changed"]

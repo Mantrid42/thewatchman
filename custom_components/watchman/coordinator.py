@@ -7,9 +7,6 @@ from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any
 
-if TYPE_CHECKING:
-    from .hub import WatchmanHub
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     EVENT_CALL_SERVICE,
@@ -17,6 +14,7 @@ from homeassistant.const import (
     EVENT_SERVICE_REMOVED,
 )
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.entity_registry import EVENT_ENTITY_REGISTRY_UPDATED
@@ -65,6 +63,9 @@ from .utils.utils import (
     is_action,
     obfuscate_id,
 )
+
+if TYPE_CHECKING:
+    from .hub import WatchmanHub
 
 parser_lock = asyncio.Lock()
 
@@ -153,6 +154,18 @@ def _is_available(state: Any) -> bool:
     return val not in ("unavailable", "unknown", "missing", "None")
 
 
+def _ignored_by_label(
+    hass: HomeAssistant, entity: er.RegistryEntry, labels: set[str]
+) -> bool:
+    """Check the owning device only if the entity itself did not match."""
+    if not labels.isdisjoint(entity.labels):
+        return True
+    if not entity.device_id:
+        return False
+    device = dr.async_get(hass).async_get(entity.device_id)
+    return device is not None and not labels.isdisjoint(device.labels)
+
+
 def check_single_entity_status( # noqa: PLR0911
     hass: HomeAssistant,
     entry: str,
@@ -196,13 +209,8 @@ def check_single_entity_status( # noqa: PLR0911
         if hass.states.get(entry) or reg_entry:
             return None
     # --- PHASE 2: CONFIGURATION FILTERS ---
-    if ctx.ignored_labels and reg_entry:
-        if not ctx.ignored_labels.isdisjoint(reg_entry.labels):
-            return None
-        if reg_entry.device_id:
-            device = dr.async_get(hass).async_get(reg_entry.device_id)
-            if device and not ctx.ignored_labels.isdisjoint(device.labels):
-                return None
+    if ctx.ignored_labels and reg_entry and _ignored_by_label(hass, reg_entry, ctx.ignored_labels):
+        return None
     # --- PHASE 3: CONTEXT ANALYSIS ---
     # Expensive checks (parsing automations) only if everything else failed
     if not _is_safe_to_report(hass, entry, data, ctx, is_entity_check):
@@ -360,7 +368,7 @@ class WatchmanCoordinator(DataUpdateCoordinator):
         return self._filter_context_cache
 
     @callback
-    def _handle_automation_state_change(self, event: Event) -> None:
+    def _handle_automation_state_change(self, event: Event[Any]) -> None:
         """Handle state changes for automations (toggles)."""
         old_state = event.data.get("old_state")
         new_state = event.data.get("new_state")
@@ -502,7 +510,7 @@ class WatchmanCoordinator(DataUpdateCoordinator):
                     "id": entity,
                     "state": format_state(state),
                     "friendly_name": name or "",
-                    "occurrences": format_occurrences(parsed_entity_list[entity]["occurrences"], 0),
+                    "occurrences": format_occurrences(parsed_entity_list[entity]["occurrences"], 0, compact=True),
                 }
             )
 
@@ -510,7 +518,7 @@ class WatchmanCoordinator(DataUpdateCoordinator):
         service_attrs = [
             {
                 "id": service,
-                "occurrences": format_occurrences(parsed_service_list[service]["occurrences"], 0),
+                "occurrences": format_occurrences(parsed_service_list[service]["occurrences"], 0, compact=True),
             }
             for service in services_missing
         ]
@@ -526,6 +534,33 @@ class WatchmanCoordinator(DataUpdateCoordinator):
             COORD_DATA_PROCESSED_FILES: self.data.get(COORD_DATA_PROCESSED_FILES, 0),
             COORD_DATA_IGNORED_FILES: self.data.get(COORD_DATA_IGNORED_FILES, 0),
         }
+
+    def annotate_report(self, *collections: dict[str, Any]) -> None:
+        """Resolve live names and status once per owner at report time."""
+        ctx = self._build_filter_context()
+        owners: dict[str, dict[str, str]] = {}
+        for items in collections:
+            for refs in items.values():
+                for ref in refs:
+                    context = ref.get("context") or {}
+                    owner = context.get("parent_id")
+                    if context.get("parent_type") != "automation" or not owner:
+                        continue
+                    if owner not in owners:
+                        entity_id = ctx.automation_map.get(owner, owner)
+                        entry = ctx.entity_registry.async_get(entity_id)
+                        state = self.hass.states.get(entity_id)
+                        status = ""
+                        if entry and entry.disabled_by:
+                            status = "disabled"
+                        elif state and state.state == "off":
+                            status = "off"
+                        name = entry.name or entry.original_name if entry else None
+                        owners[owner] = {
+                            "owner_name": state.name if state else name or "",
+                            "owner_status": status,
+                        }
+                    context.update(owners[owner])
 
     async def async_get_detailed_report_data(self) -> dict[str, Any]:
         """Return detailed report data with missing items lists."""
@@ -547,6 +582,15 @@ class WatchmanCoordinator(DataUpdateCoordinator):
             ctx,
             item_type="entity",
         )
+
+        return self.detailed_report(missing_entities, missing_services)
+
+    def detailed_report(
+        self, missing_entities: dict[str, Any], missing_services: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Build the response from the same occurrences used for rendering."""
+        ctx = self._build_filter_context()
+        self.annotate_report(missing_entities, missing_services)
 
         def flatten_occurrences(
             item_id: str, occurrences: list[dict[str, Any]], state: str
@@ -705,6 +749,8 @@ class WatchmanCoordinator(DataUpdateCoordinator):
     async def _execute_parse(self, ignore_mtime: bool = False) -> None:
         """Execute the heavy parsing logic."""
         if self.safe_mode:
+            if ignore_mtime:
+                raise HomeAssistantError("Watchman cannot reparse files in safe mode.")
             _LOGGER.warning("_execute_parse: Watchman is in Safe Mode. Skipping parse.")
             return
 
@@ -727,11 +773,18 @@ class WatchmanCoordinator(DataUpdateCoordinator):
                 # After scan, we definitely need full rescan of items status
                 self._force_full_rescan = True
 
+            elif ignore_mtime:
+                raise HomeAssistantError("Watchman could not complete the requested scan.")
+
             # Refresh data and notify sensors
             await self.async_refresh()
+            if ignore_mtime and not self.last_update_success:
+                raise HomeAssistantError("Watchman could not refresh the report after scanning.")
             self.async_update_entity_tracking()
 
         except Exception as err:
+            if ignore_mtime:
+                raise
             _LOGGER.exception(f"Error during watchman parse: {err}")
 
         finally:
@@ -754,7 +807,7 @@ class WatchmanCoordinator(DataUpdateCoordinator):
         return self.data.get(COORD_DATA_PARSE_DURATION, 0.0)
 
     @callback
-    def _handle_state_change_event(self, event: Event) -> None:
+    def _handle_state_change_event(self, event: Event[Any]) -> None:
         """Handle state change event for monitored entities."""
         if self.hub.is_scanning:
             _LOGGER.debug("Scan in progress, skipping state change event.")
@@ -797,6 +850,19 @@ class WatchmanCoordinator(DataUpdateCoordinator):
             )
         else:
             _LOGGER.debug("No entities to monitor.")
+
+    async def _async_on_device_updated(self, event: Event[Any]) -> None:
+        """Refresh only when a monitored device changes labels."""
+        if event.data.get("action") != "update" or "labels" not in event.data.get("changes", {}):
+            return
+        if not self.config_entry or not self.config_entry.data.get(CONF_IGNORED_LABELS):
+            return
+        entities = er.async_entries_for_device(
+            er.async_get(self.hass), event.data["device_id"], include_disabled_entities=True
+        )
+        if any(self.hub.is_monitored_entity(entity.entity_id) for entity in entities):
+            self._force_full_rescan = True
+            await self.async_request_refresh()
 
     def subscribe_to_events(self, entry: ConfigEntry) -> None:
         """Subscribe to Home Assistant events."""
@@ -841,7 +907,7 @@ class WatchmanCoordinator(DataUpdateCoordinator):
                     return
 
                 # 2. Monitored Entity changes -> Full Rescan
-                if entity_id and entity_id in (self.hub._monitored_entities or ()):
+                if entity_id and self.hub.is_monitored_entity(entity_id):
                     # Optimization Note: While we could technically use incremental update here
                     # (by adding to dirty_entities), we opt for a full rescan to guarantee
                     # consistency when metadata changes. This covers low-frequency administrative
@@ -850,21 +916,8 @@ class WatchmanCoordinator(DataUpdateCoordinator):
                     self._force_full_rescan = True
                     await self.async_request_refresh()
 
-        async def async_on_device_updated(event: Event) -> None:
-            if event.data.get("action") != "update" or "labels" not in event.data.get("changes", {}):
-                return
-            monitored = self.hub._monitored_entities
-            if not monitored or not entry.data.get(CONF_IGNORED_LABELS):
-                return
-            entities = er.async_entries_for_device(
-                er.async_get(self.hass), event.data["device_id"], include_disabled_entities=True
-            )
-            if any(entity.entity_id in monitored for entity in entities):
-                self._force_full_rescan = True
-                await self.async_request_refresh()
-
         entry.async_on_unload(
-            self.hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, async_on_device_updated)
+            self.hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, self._async_on_device_updated)
         )
 
         # Config/Service/Reload events
@@ -982,7 +1035,7 @@ class WatchmanCoordinator(DataUpdateCoordinator):
                         "id": entity,
                         "state": format_state(state),
                         "friendly_name": name or "",
-                        "occurrences": format_occurrences(parsed_entity_list[entity]["occurrences"], 0),
+                        "occurrences": format_occurrences(parsed_entity_list[entity]["occurrences"], 0, compact=True),
                     }
                 )
 
@@ -990,7 +1043,7 @@ class WatchmanCoordinator(DataUpdateCoordinator):
             service_attrs = [
                 {
                     "id": service,
-                    "occurrences": format_occurrences(parsed_service_list[service]["occurrences"], 0),
+                    "occurrences": format_occurrences(parsed_service_list[service]["occurrences"], 0, compact=True),
                 }
                 for service in services_missing
             ]

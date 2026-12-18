@@ -251,6 +251,5 @@ async def async_report_to_notification(
 
     report_chunks = await report(hass, **report_data, render=text_renderer, chunk_size=chunk_size)
     for msg_chunk in report_chunks:
-        data["message"] = msg_chunk
-        # blocking=True ensures send order
-        await hass.services.async_call(domain, action, data, blocking=True)
+        # Give each service call its own payload and preserve send order.
+        await hass.services.async_call(domain, action, {**data, "message": msg_chunk}, blocking=True)

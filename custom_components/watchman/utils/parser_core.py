@@ -1,16 +1,18 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Generator
 import contextlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import datetime
 import fnmatch
+from functools import partial
+import json
 import logging
 import os
 from pathlib import Path
 import re
 import sqlite3
 import time
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import yaml
 
@@ -40,9 +42,8 @@ from .parser_const import (
 )
 from .yaml_loader import LineLoader
 
-
-FOUND_ITEMS_QUERY = """
-    SELECT fi.entity_id, pf.path, fi.line, fi.item_type, fi.parent_type, fi.parent_alias, fi.parent_id
+_ITEM_COLUMNS = "SELECT fi.entity_id, pf.path, fi.line, fi.item_type, fi.parent_type, fi.parent_alias, fi.parent_id"
+_VISIBLE_ITEMS = """
     FROM found_items fi
     JOIN processed_files pf ON fi.file_id = pf.file_id
     WHERE fi.item_type != 'scene_definition'
@@ -50,6 +51,9 @@ FOUND_ITEMS_QUERY = """
           SELECT entity_id FROM found_items WHERE item_type = 'scene_definition'
       ))
 """
+
+
+FOUND_ITEMS_QUERY = _ITEM_COLUMNS + _VISIBLE_ITEMS
 
 
 @dataclass
@@ -70,6 +74,7 @@ class ParserContext:
     parent_type: str | None = None
     parent_id: str | None = None
     parent_alias: str | None = None
+    location: dict[str, str] | None = None
 
 
 DEFAULT_CONTEXT = ParserContext()
@@ -87,6 +92,7 @@ class FoundItem(TypedDict):
     parent_type: str | None
     parent_id: str | None
     parent_alias: str | None
+    location: NotRequired[dict[str, str] | None]
 
 def get_domains(hass: HomeAssistant | None = None) -> list[str]:
     """Return a list of valid domains."""
@@ -235,6 +241,7 @@ def _scan_string_for_entities(
                 "parent_type": context.parent_type,
                 "parent_id": context.parent_id,
                 "parent_alias": context.parent_alias,
+                "location": context.location,
             }
         )
 
@@ -280,10 +287,12 @@ def _derive_context(
 
     # Heuristic: use parent key as ID if no explicit ID is present
     # This is common in named scripts: `script_name: { sequence: ... }`
-    if not c_id and parent_key:
+    if not c_id and parent_key and _is_script(node):
         c_id = parent_key
 
-    if _is_automation(node):
+    if _is_automation(node) or (
+        "use_blueprint" in node and ("id" in node or "alias" in node)
+    ):
         return ParserContext(
             is_active=True,
             parent_type="automation",
@@ -300,6 +309,54 @@ def _derive_context(
         )
 
     return parent_context
+
+
+def _title(value: Any) -> str:
+    """Use only literal scalar names, without evaluating template expressions."""
+    if not isinstance(value, str) or is_template(value) or getattr(value, "is_tag", False):
+        return ""
+    return " ".join(value.split())
+
+
+def _location_context(
+    node: dict, parent: ParserContext, key: str | None, position: str, index: int | None
+) -> ParserContext:
+    """Track structural identity independently of names, lines and owner IDs."""
+    if parent.parent_type == "dashboard":
+        location = dict(parent.location or {})
+        if key == "views" and index is not None:
+            location.update(
+                view_title=_title(node.get("title")),
+                view_path=_title(node.get("path")),
+                view_number=str(index + 1),
+            )
+        elif key in {"cards", "card", "sections", "badges", "hui_card"}:
+            title = _title(node.get("title")) or _title(node.get("name"))
+            if title:
+                location["card_title"] = title
+        else:
+            return parent
+        return replace(parent, location={**location, "group": position})
+
+    if parent.parent_type or parent.is_active:
+        return parent
+    if isinstance(node.get("views"), list):
+        return ParserContext(
+            parent_type="dashboard",
+            location={"dashboard_title": _title(node.get("title")), "group": position},
+        )
+
+    owner = _derive_context(node, parent, key if index is None else None)
+    if owner is not parent:
+        return replace(owner, location={"group": position})
+
+    name = _title(node.get("name"))
+    if name and isinstance(node.get("entities"), dict):
+        owner = ParserContext(parent_type="scene", parent_alias=name, location={"group": position})
+    elif name and any(k in node for k in ("state", "value_template")):
+        owner = ParserContext(parent_type="template", parent_alias=name, location={"group": position})
+    return owner
+
 
 def _is_part_of_concatenation(text: str, match: re.Match) -> bool:
     start, end = match.span(1)
@@ -366,6 +423,31 @@ def _sanitize_jinja_comments(text: str) -> str:
     return re.sub(r"{#.*?#}", repl, text, flags=re.DOTALL)
 
 
+def _index_scene(data: dict, results: list[FoundItem]) -> None:
+    """Keep declarations in the index without exposing them as references."""
+    # Index literal scene declarations alongside their source file. Resolve
+    # them at read time so unchanged files retain their original references.
+    if data.get("action", data.get("service")) == "scene.create":
+        payload = data.get("data") or data.get("data_template")
+        scene_id = payload.get("scene_id") if isinstance(payload, dict) else None
+        if (
+            isinstance(scene_id, str)
+            and not getattr(scene_id, "is_tag", False)
+            and re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", scene_id)
+        ):
+            results.append({
+                "line": getattr(scene_id, "line", 0),
+                "entity_id": f"scene.{scene_id}",
+                "item_type": "scene_definition",
+                "is_key": False,
+                "key_name": "scene_id",
+                "is_automation_context": False,
+                "parent_type": None,
+                "parent_id": None,
+                "parent_alias": None,
+            })
+
+
 def _recursive_search(
     data: Any,
     breadcrumbs: list[Any],
@@ -375,40 +457,19 @@ def _recursive_search(
     current_context: ParserContext | None = None,
     expected_item_type: str = "entity",
     parent_key: str | None = None,
+    position: tuple[int, ...] = (0,),
 ) -> None:
-    """Recursively searches for entities and services."""
-    if current_context is None:
-        current_context = DEFAULT_CONTEXT
-        # Check if the ROOT node itself establishes a context (e.g., Root Automation)
-        if not breadcrumbs and isinstance(data, dict):
-            current_context = _derive_context(data, current_context)
+    """Recursively search for entities and services."""
+    current_context = current_context or DEFAULT_CONTEXT
+    if isinstance(data, dict):
+        index = position[-1] if breadcrumbs and isinstance(breadcrumbs[-1], list) else None
+        current_context = _location_context(data, current_context, parent_key, ".".join(map(str, position)), index)
 
     is_esphome = file_type == "esphome_yaml"
 
     if isinstance(data, dict):
-        # Index literal scene declarations alongside their source file. Resolve
-        # them at read time so unchanged files retain their original references.
-        if data.get("action", data.get("service")) == "scene.create":
-            payload = data.get("data") or data.get("data_template")
-            scene_id = payload.get("scene_id") if isinstance(payload, dict) else None
-            if (
-                isinstance(scene_id, str)
-                and not getattr(scene_id, "is_tag", False)
-                and re.fullmatch(r"[a-z0-9]+(?:_[a-z0-9]+)*", scene_id)
-            ):
-                results.append({
-                    "line": getattr(scene_id, "line", 0),
-                    "entity_id": f"scene.{scene_id}",
-                    "item_type": "scene_definition",
-                    "is_key": False,
-                    "key_name": "scene_id",
-                    "is_automation_context": False,
-                    "parent_type": None,
-                    "parent_id": None,
-                    "parent_alias": None,
-                })
-
-        for key, value in data.items():
+        _index_scene(data, results)
+        for offset, (key, value) in enumerate(data.items()):
             line_no = getattr(key, "line", None)
 
             # exclude whole branch with key name from IGNORED_BRANCH_KEYS
@@ -455,6 +516,7 @@ def _recursive_search(
                             "parent_type": current_context.parent_type,
                             "parent_id": current_context.parent_id,
                             "parent_alias": current_context.parent_alias,
+                            "location": current_context.location,
                         }
                     )
 
@@ -465,28 +527,20 @@ def _recursive_search(
             )
             next_type = "service" if is_action_key else "entity"
 
-            # Recurse
-            # Calculate context for the child node
-            child_ctx = current_context
-            if isinstance(value, dict):
-                child_ctx = _derive_context(value, current_context, parent_key=key)
-
             _recursive_search(
                 value,
                 [*breadcrumbs, data],
                 results,
                 file_type,
                 entity_pattern,
-                child_ctx,
+                current_context,
                 next_type,
                 parent_key=key,
+                position=(*position, offset),
             )
 
     elif isinstance(data, list):
-        for item in data:
-            child_ctx = current_context
-            if isinstance(item, dict):
-                child_ctx = _derive_context(item, current_context)
+        for offset, item in enumerate(data):
             # List items inherit expected_item_type from parent
             # List items inherit parent_key from parent (e.g. entity_id: [item1, item2])
             _recursive_search(
@@ -495,9 +549,10 @@ def _recursive_search(
                 results,
                 file_type,
                 entity_pattern,
-                child_ctx,
+                current_context,
                 expected_item_type,
                 parent_key=parent_key,
+                position=(*position, offset),
             )
 
     elif isinstance(data, str):
@@ -553,6 +608,7 @@ def _recursive_search(
                             "parent_type": current_context.parent_type,
                             "parent_id": current_context.parent_id,
                             "parent_alias": current_context.parent_alias,
+                            "location": current_context.location,
                         }
                     )
                 else:
@@ -595,6 +651,7 @@ def _recursive_search(
                     "parent_type": current_context.parent_type,
                     "parent_id": current_context.parent_id,
                     "parent_alias": current_context.parent_alias,
+                    "location": current_context.location,
                 }
             )
 
@@ -666,15 +723,10 @@ def _parse_content(content: str, file_type: str, filepath: str | None = None, lo
         if filepath and filepath.endswith("core.config_entries"):
             _parse_config_entries_file(data, results, file_type, entity_pattern)
         else:
-            if (
-                filepath
-                and Path(filepath).parent.name == ".storage"
-                and Path(filepath).name.startswith("lovelace")
-                and isinstance(data, dict)
-                and "version" in data and "data" in data
-                and data.get("key") == Path(filepath).name
-            ):
-                del data["key"]
+            if filepath and isinstance(data, dict) and "version" in data and "data" in data:
+                path = Path(filepath)
+                if path.parent.name == ".storage" and path.name.startswith("lovelace") and data.get("key") == path.name:
+                    del data["key"]
             _recursive_search(data, [], results, file_type, entity_pattern)
 
     # Deduplication
@@ -687,6 +739,7 @@ def _parse_content(content: str, file_type: str, filepath: str | None = None, lo
             item["item_type"],
             item["parent_id"],
             item["parent_type"],
+            (item.get("location") or {}).get("group"),
         )
 
         if signature in seen:
@@ -837,7 +890,7 @@ def _scan_files_sync(root_path: str, ignored_patterns: list[str], enforce_file_s
 class WatchmanParser:
     """Parses HA configuration files to extract entities and actions."""
 
-    def __init__(self, db_path: str, executor: Callable[[Callable, Any], Awaitable[Any]] | None = None) -> None:
+    def __init__(self, db_path: str, executor: Callable[..., Awaitable[Any]] | None = None) -> None:
         self.db_path = db_path
         # default_async_executor is used by parser CLI
         self.executor = executor or default_async_executor
@@ -899,6 +952,7 @@ class WatchmanParser:
                             parent_type TEXT,
                             parent_id TEXT,
                             parent_alias TEXT,
+                            location TEXT,
                                             FOREIGN KEY(file_id) REFERENCES processed_files(file_id) ON DELETE CASCADE
                                         )"""
             )
@@ -975,13 +1029,6 @@ class WatchmanParser:
             path.unlink(missing_ok=True)
             return self._create_fresh_db(db_path)
 
-    async def _async_scan_files(self, root_path: str, ignored_patterns: list[str], enforce_file_size: bool = True) -> tuple[list[dict[str, Any]], int]:
-        """Phase 1: Synchronous file scanning (offloaded to thread).
-
-        Calls _scan_files_sync in executor.
-        """
-        return await self.executor(_scan_files_sync, root_path, ignored_patterns, enforce_file_size)
-
     async def async_scan(
         self,
         root_path: str,
@@ -992,10 +1039,25 @@ class WatchmanParser:
         enforce_file_size: bool = True,
         ignore_mtime: bool = False,
     ) -> ParseResult | None:
-        """Orchestrates the scanning process.
+        """Keep filesystem access, SQLite and parsing on the same worker thread."""
+        scan = partial(
+            self._scan_sync, root_path, ignored_files,
+            custom_domains=custom_domains, base_path=base_path,
+            enforce_file_size=enforce_file_size, ignore_mtime=ignore_mtime,
+        )
+        return await self.executor(scan)
 
-        If ignore_mtime = True, unmodified files will be scanned again
-        """
+    def _scan_sync(
+        self,
+        root_path: str,
+        ignored_files: list[str],
+        *,
+        custom_domains: list[str] | None,
+        base_path: str | None,
+        enforce_file_size: bool,
+        ignore_mtime: bool,
+    ) -> ParseResult | None:
+        """Reconcile the cache and apply the complete scan in one transaction."""
         start_time = time.monotonic()
         try:
             # --- Phase 0: Setup ---
@@ -1011,7 +1073,7 @@ class WatchmanParser:
                 f"Parser (Scan): Starting scan of {root_path} with ignore patterns: {ignored_files}"
             )
             scan_time = time.monotonic()
-            files_scanned, ignored_count = await self._async_scan_files(
+            files_scanned, ignored_count = _scan_files_sync(
                 root_path, ignored_files, enforce_file_size
             )
             _LOGGER.debug(
@@ -1095,11 +1157,7 @@ class WatchmanParser:
                     scan_date = file_info["scan_date"]
                     file_id = file_info["file_id"]
 
-                    # Execute parsing in executor (CPU-bound)
-                    # We do this sequentially to avoid CPU bursts
-                    count, items, detected_ftype = await self.executor(
-                        process_file_sync, filepath, entity_pattern
-                    )
+                    count, items, detected_ftype = process_file_sync(filepath, entity_pattern)
 
                     # Update DB immediately (transaction is still open until we exit context manager)
                     if file_id:
@@ -1134,8 +1192,8 @@ class WatchmanParser:
 
                         cursor.execute(
                             """INSERT INTO found_items
-                                        (file_id, line, entity_id, item_type, is_key, key_name, is_automation_context, parent_type, parent_id, parent_alias)
-                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                                        (file_id, line, entity_id, item_type, is_key, key_name, is_automation_context, parent_type, parent_id, parent_alias, location)
+                                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                             (
                                 file_id,
                                 item["line"],
@@ -1147,6 +1205,7 @@ class WatchmanParser:
                                 item["parent_type"],
                                 item["parent_id"],
                                 item["parent_alias"],
+                                json.dumps(item["location"]) if item.get("location") else None,
                             ),
                         )
 
@@ -1229,18 +1288,21 @@ class WatchmanParser:
             """,)
             return cursor.fetchall()
 
-    def get_found_items(self, item_type: str | None = None) -> list[tuple]:
+    def get_found_items(self, item_type: str | None = None, *, include_location: bool = False) -> list[tuple]:
         """Fetch found items from the database.
 
         Args:
             item_type: 'entity', 'service', or 'all' (default).
+            include_location: Append JSON display context for the hub.
 
         Returns:
             List of tuples: (entity_id, path, line, item_type, parent_type, parent_alias, parent_id)
 
         """
         query = FOUND_ITEMS_QUERY
-        params = ()
+        if include_location:
+            query = _ITEM_COLUMNS + ", fi.location" + _VISIBLE_ITEMS
+        params: tuple[str, ...] = ()
         if item_type and item_type != 'all':
             query += " AND fi.item_type = ?"
             params = (item_type,)

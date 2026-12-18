@@ -127,6 +127,10 @@ class WatchmanServicesSetup:
             "last_check_duration": self.coordinator.last_check_duration,
         }
 
+        response = self.coordinator.detailed_report(
+            report_data["missing_entities"], report_data["missing_services"]
+        )
+
         # call notification action even when send notification = False
         if send_notification or action_name:
             await async_report_to_notification(
@@ -141,4 +145,4 @@ class WatchmanServicesSetup:
                     f"Unable to write report to file '{exception.filename}': {exception.strerror} [Error:{exception.errno}]"
                 )
 
-        return await self.coordinator.async_get_detailed_report_data()
+        return response

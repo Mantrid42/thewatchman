@@ -1,6 +1,8 @@
 """Watchman Hub - Asynchronous wrapper for WatchmanParser."""
 from collections.abc import Callable
 import fnmatch
+import json
+from pathlib import Path
 import sqlite3
 from typing import Any
 
@@ -10,6 +12,30 @@ from .const import BUNDLED_IGNORED_ITEMS, CONF_ENFORCE_FILE_SIZE, CONF_IGNORED_I
 from .utils.logger import _LOGGER
 from .utils.parser_core import ParseResult, WatchmanParser, get_domains
 from .utils.utils import get_config
+
+
+def _occurrence_context(item: tuple, dashboards: dict | None) -> dict[str, Any] | None:
+    """Combine cached source information with the configured dashboard name."""
+    _, path, _, _, parent_type, parent_alias, parent_id, *extra = item
+
+    context: dict[str, Any] | None = None
+    if parent_type or parent_alias or parent_id:
+        context = {
+            "parent_type": parent_type,
+            "parent_alias": parent_alias,
+            "parent_id": parent_id
+        }
+
+        if extra and extra[0]:
+            context.update(json.loads(extra[0]))
+        if parent_type == "dashboard":
+            title, url = (dashboards or {}).get(path, (None, None))
+            context["dashboard_id"] = Path(path).stem if path.endswith((".yaml", ".yml")) else Path(path).name.removeprefix("lovelace.")
+            if title:
+                context["dashboard_title"] = title
+            if url:
+                context["dashboard_url"] = url
+    return context
 
 
 class WatchmanHub:
@@ -26,13 +52,17 @@ class WatchmanHub:
 
         self._parser = WatchmanParser(db_path, executor=ha_executor)
         self.cached_items = {}
-        self._monitored_entities = None
-        self._monitored_services = None
+        self._monitored_entities: set[str] | None = None
+        self._monitored_services: set[str] | None = None
 
     @property
     def is_scanning(self) -> bool:
         """Return True if a scan is currently in progress."""
         return self._is_scanning
+
+    def is_monitored_entity(self, entity_id: str) -> bool:
+        """Handle registry updates during cache invalidation."""
+        return self._monitored_entities is not None and entity_id in self._monitored_entities
 
     def is_monitored_service(self, service_id: str) -> bool:
         """Check if service is monitored (fast cache check)."""
@@ -42,9 +72,19 @@ class WatchmanHub:
 
     async def async_get_all_items(self) -> dict[str, dict[str, Any]]:
         """Return all parsed items (entities and services) in one pass."""
-        return await self.hass.async_add_executor_job(self._get_all_items_sync)
+        # Snapshot HA metadata on the event loop. Dashboard renames then
+        # take effect without touching the cached YAML or JSON.
+        dashboards = {}
+        lovelace = self.hass.data.get("lovelace")
+        for url, dashboard in getattr(lovelace, "dashboards", {}).items():
+            config = getattr(dashboard, "config", None) or {}
+            filename = config.get("filename") or (
+                f".storage/lovelace.{config['id']}" if config.get("id") else ".storage/lovelace"
+            )
+            dashboards[str(Path(filename))] = (config.get("title"), url)
+        return await self.hass.async_add_executor_job(self._get_all_items_sync, dashboards)
 
-    def _get_all_items_sync(self) -> dict[str, dict[str, Any]]:
+    def _get_all_items_sync(self, dashboards: dict | None = None) -> dict[str, dict[str, Any]]:
         """Fetch ALL items in one go and split them in memory."""
         ignored_items = get_config(self.hass, CONF_IGNORED_ITEMS, [])
         final_ignored_items = list(set((ignored_items or []) + BUNDLED_IGNORED_ITEMS))
@@ -53,7 +93,7 @@ class WatchmanHub:
         services = {}
 
         try:
-            raw_items = self._parser.get_found_items(item_type='all')
+            raw_items = self._parser.get_found_items(item_type='all', include_location=True)
         except sqlite3.OperationalError as e:
             _LOGGER.warning(f"Database busy during read, returning cached/empty data: {e}")
             # Try to return cached data if available, else empty
@@ -84,18 +124,8 @@ class WatchmanHub:
                 target_dict[entity_id]["locations"][path] = []
             target_dict[entity_id]["locations"][path].append(line)
 
-            parent_type = item[4]
-            parent_alias = item[5]
-            parent_id = item[6]
-
-            context = None
-            if parent_type or parent_alias or parent_id:
-                context = {
-                    "parent_type": parent_type,
-                    "parent_alias": parent_alias,
-                    "parent_id": parent_id
-                }
-
+            parent_type, parent_id = item[4], item[6]
+            context = _occurrence_context(item, dashboards)
             target_dict[entity_id]["occurrences"].append({
                 "path": path,
                 "line": line,
