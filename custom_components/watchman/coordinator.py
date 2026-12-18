@@ -270,6 +270,7 @@ class WatchmanCoordinator(DataUpdateCoordinator):
         self._status = STATE_WAITING_HA
         self._needs_parse = False
         self._parse_task: asyncio.Task | None = None
+        self._parsing_all_files = False
         self._cooldown_unsub = None
         self._delay_unsub = None
         self._unsub_state_listener: CALLBACK_TYPE | None = None
@@ -667,6 +668,7 @@ class WatchmanCoordinator(DataUpdateCoordinator):
         # 3. Start background task
         _LOGGER.debug(f"🚀 Background parse started: force_immediate={force_immediate}")
         self._cooldown_unsub = None
+        self._parsing_all_files = False
         self._parse_task = self.hass.async_create_background_task(
             self._execute_parse(), "watchman_parse"
         )
@@ -686,14 +688,19 @@ class WatchmanCoordinator(DataUpdateCoordinator):
             self._delay_unsub.cancel()
             self._delay_unsub = None
 
-        # If already running, return the running task
-        if self._parse_task and not self._parse_task.done():
-            _LOGGER.debug("Force parse requested, but parser is already running. Waiting to reuse its results.")
-            return await self._parse_task
+        # Publish service scans just like background scans. A full scan can
+        # satisfy either request, but an incremental one cannot satisfy both.
+        while self._parse_task and not self._parse_task.done():
+            sufficient = not ignore_mtime or self._parsing_all_files
+            await asyncio.shield(self._parse_task)
+            if sufficient:
+                return
 
-        # Otherwise, run immediately
-        _LOGGER.debug("Force parse requested. Starting immediately.")
-        return await self._execute_parse(ignore_mtime=ignore_mtime)
+        self._parsing_all_files = ignore_mtime
+        self._parse_task = self.hass.async_create_background_task(
+            self._execute_parse(ignore_mtime=ignore_mtime), "watchman_report_parse"
+        )
+        await asyncio.shield(self._parse_task)
 
     async def _execute_parse(self, ignore_mtime: bool = False) -> None:
         """Execute the heavy parsing logic."""
@@ -733,6 +740,7 @@ class WatchmanCoordinator(DataUpdateCoordinator):
                 lambda: Path(lock_path).unlink(missing_ok=True)
             )
             self.update_status(STATE_IDLE)
+            self._parsing_all_files = False
             self._parse_task = None
             _LOGGER.debug("🏁 Background parse finished.")
 

@@ -6,7 +6,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import CONF_REPORT_PATH, DOMAIN, REPORT_SERVICE_NAME
+from .const import CONF_CREATE_FILE, CONF_FORCE_PARSING, CONF_REPORT_PATH, DOMAIN, REPORT_SERVICE_NAME
 from .utils.entity import update_or_cleanup_entity
 from .utils.utils import get_config
 
@@ -37,7 +37,7 @@ class WatchmanReportButton(ButtonEntity):
         await self.hass.services.async_call(
             DOMAIN,
             REPORT_SERVICE_NAME,
-            {"parse_config": True},
+            {CONF_CREATE_FILE: True, CONF_FORCE_PARSING: True},
             blocking=True
         )
         report_path = get_config(self.hass, CONF_REPORT_PATH)
@@ -45,6 +45,7 @@ class WatchmanReportButton(ButtonEntity):
             "persistent_notification",
             "create",
             {
+                "notification_id": "watchman_report_file_ready",
                 "title": "🛡️Watchman",
                 "message": f"Watchman Report is ready: {report_path}"
             }

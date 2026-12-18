@@ -115,9 +115,6 @@ class WatchmanServicesSetup:
 
         # Always trigger a parser run (default: incremental, unless forced)
         await self.coordinator.async_force_parse(ignore_mtime=force_parsing)
-        # TODO: coordinator._*_cache are not immediately updated after async_force_parse
-        # so cache is not 100% fresh and may does not correspond to latest parsing results
-        # we have to run await coordinator.async_request_refresh() somehow
 
         report_data = {
             "missing_entities": self.coordinator._missing_entities_cache,

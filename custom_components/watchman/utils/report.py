@@ -237,11 +237,17 @@ async def async_report_to_notification(
     action = ".".join(action_str.split(".")[1:])
 
     data = {} if service_data is None else service_data.copy()
-    # only inject notification_id for persistent_notification service
-    if domain == "persistent_notification" and "notification_id" not in data:
-        data["notification_id"] = "watchman_report"
-
-    _LOGGER.debug(f"SERVICE_DATA {data}")
+    if action_str in {"persistent_notification.create", "notify.persistent_notification"}:
+        # Use the native action for replacement. Sending multiple chunks with
+        # the same ID would leave only the last chunk visible.
+        domain, action = "persistent_notification", "create"
+        nested = data.get("data")
+        default_id = nested.get("notification_id") if isinstance(nested, dict) else None
+        data = {
+            "notification_id": data.get("notification_id", default_id or "watchman_report"),
+            **({"title": data["title"]} if "title" in data else {}),
+        }
+        chunk_size = 0
 
     report_chunks = await report(hass, **report_data, render=text_renderer, chunk_size=chunk_size)
     for msg_chunk in report_chunks:
