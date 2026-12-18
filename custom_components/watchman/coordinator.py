@@ -17,7 +17,7 @@ from homeassistant.const import (
     EVENT_SERVICE_REMOVED,
 )
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.entity_registry import EVENT_ENTITY_REGISTRY_UPDATED
 from homeassistant.helpers.event import async_track_state_change_event
@@ -117,15 +117,16 @@ def _is_safe_to_report(
         ctx.automation_map,
     )
 
-    if ctx.exclude_disabled and automations:
-        all_parents_disabled = True
-        for parent_id in automations:
-            if parent_id not in ctx.disabled_automations:
-                all_parents_disabled = False
-                break
-
-        if all_parents_disabled:
-            return False
+    # Aggregate parent IDs omit standalone references and unresolved owners.
+    refs = data.get("occurrences")
+    if ctx.exclude_disabled and refs and all(
+        (context := ref.get("context"))
+        and context.get("parent_type") == "automation"
+        and (owner := context.get("parent_id"))
+        and ctx.automation_map.get(str(owner), str(owner)) in ctx.disabled_automations
+        for ref in refs
+    ):
+        return False
 
     if is_entity_check and automations:
         auto_id = next(iter(automations))
@@ -195,11 +196,13 @@ def check_single_entity_status( # noqa: PLR0911
         if hass.states.get(entry) or reg_entry:
             return None
     # --- PHASE 2: CONFIGURATION FILTERS ---
-    # 2. Check Ignored Labels (Applies to BOTH entities and actions)
-    # Use the pre-fetched reg_entry
-    if ctx.ignored_labels and reg_entry and hasattr(reg_entry, "labels") and \
-        not ctx.ignored_labels.isdisjoint(reg_entry.labels):
+    if ctx.ignored_labels and reg_entry:
+        if not ctx.ignored_labels.isdisjoint(reg_entry.labels):
             return None
+        if reg_entry.device_id:
+            device = dr.async_get(hass).async_get(reg_entry.device_id)
+            if device and not ctx.ignored_labels.isdisjoint(device.labels):
+                return None
     # --- PHASE 3: CONTEXT ANALYSIS ---
     # Expensive checks (parsing automations) only if everything else failed
     if not _is_safe_to_report(hass, entry, data, ctx, is_entity_check):
@@ -830,7 +833,7 @@ class WatchmanCoordinator(DataUpdateCoordinator):
                     return
 
                 # 2. Monitored Entity changes -> Full Rescan
-                if entity_id and entity_id in self.hub._monitored_entities:
+                if entity_id and entity_id in (self.hub._monitored_entities or ()):
                     # Optimization Note: While we could technically use incremental update here
                     # (by adding to dirty_entities), we opt for a full rescan to guarantee
                     # consistency when metadata changes. This covers low-frequency administrative
@@ -838,6 +841,23 @@ class WatchmanCoordinator(DataUpdateCoordinator):
                     _LOGGER.debug(f"⚡Registry update for monitored entity {obfuscate_id(entity_id)} -> Force Full Rescan")
                     self._force_full_rescan = True
                     await self.async_request_refresh()
+
+        async def async_on_device_updated(event: Event) -> None:
+            if event.data.get("action") != "update" or "labels" not in event.data.get("changes", {}):
+                return
+            monitored = self.hub._monitored_entities
+            if not monitored or not entry.data.get(CONF_IGNORED_LABELS):
+                return
+            entities = er.async_entries_for_device(
+                er.async_get(self.hass), event.data["device_id"], include_disabled_entities=True
+            )
+            if any(entity.entity_id in monitored for entity in entities):
+                self._force_full_rescan = True
+                await self.async_request_refresh()
+
+        entry.async_on_unload(
+            self.hass.bus.async_listen(dr.EVENT_DEVICE_REGISTRY_UPDATED, async_on_device_updated)
+        )
 
         # Config/Service/Reload events
         entry.async_on_unload(

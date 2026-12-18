@@ -20,12 +20,16 @@ async def test_exclude_disabled_automations(hass):
         "sensor.sensor_1": {
             "locations": {"config/automations.yaml": [10]},
             "automations": {"automation.automation_2"},
-            "occurrences": []
+            "occurrences": [{"path": "config/automations.yaml", "line": 10, "context": {
+                "parent_type": "automation", "parent_id": "automation.automation_2"
+            }}]
         },
         "automation.automation_1": {
             "locations": {"config/automations.yaml": [12]},
             "automations": {"automation.automation_2"},
-            "occurrences": []
+            "occurrences": [{"path": "config/automations.yaml", "line": 12, "context": {
+                "parent_type": "automation", "parent_id": "automation.automation_2"
+            }}]
         },
         "sensor.shared_sensor": {
             "locations": {"config/scripts.yaml": [5]},
@@ -40,7 +44,9 @@ async def test_exclude_disabled_automations(hass):
         "service.test_service": {
             "locations": {"config/automations.yaml": [15]},
             "automations": {"automation.automation_2"},
-            "occurrences": []
+            "occurrences": [{"path": "config/automations.yaml", "line": 15, "context": {
+                "parent_type": "automation", "parent_id": "automation.automation_2"
+            }}]
         }
     }
 
